@@ -1,0 +1,19 @@
+// --- PLIK: include/events.h ---
+#ifndef EVENTS_H_INCLUDED
+#define EVENTS_H_INCLUDED
+
+// Kody zdarzeń (Nasze "zamówienia")
+#define EV_MOVE_UP 1
+#define EV_MOVE_DOWN 2
+#define EV_MOVE_LEFT 3
+#define EV_MOVE_RIGHT 4
+#define EV_BUILD_CITY 5
+#define EV_RECRUIT 6
+#define EV_SAVE 7
+#define EV_LOAD 8
+#define EV_TRADE 9
+
+void push_event(int event_id);   // Wołają przerwania
+int pop_event();                 // Woła pętla gry; 0 = brak zdarzeń
+
+#endif

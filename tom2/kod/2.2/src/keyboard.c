@@ -1,0 +1,24 @@
+// --- PLIK: src/keyboard.c ---
+// Sterownik klawiatury PS/2
+
+#include "io.h"
+#include "events.h"
+#include "keyboard.h"
+
+// REAKCJA NA DZWONEK KLAWIATURY (IRQ1) - mniej krzyku, więcej porządku
+void keyboard_handler_c() {
+    unsigned char scancode = port_byte_in(0x60);
+
+    // Zamiast ruszać zmiennymi gry, Przerwanie tylko zgłasza Zdarzenie do Kelnera!
+    if (scancode == 0x48) push_event(EV_MOVE_UP);
+    else if (scancode == 0x50) push_event(EV_MOVE_DOWN);
+    else if (scancode == 0x4B) push_event(EV_MOVE_LEFT);
+    else if (scancode == 0x4D) push_event(EV_MOVE_RIGHT);
+    else if (scancode == 0x30) push_event(EV_BUILD_CITY); // B
+    else if (scancode == 0x13) push_event(EV_RECRUIT);    // R
+    else if (scancode == 0x1F) push_event(EV_SAVE);       // S
+    else if (scancode == 0x26) push_event(EV_LOAD);       // L
+    else if (scancode == 0x14) push_event(EV_TRADE);      // T
+
+    port_byte_out(0x20, 0x20); // EOI
+}

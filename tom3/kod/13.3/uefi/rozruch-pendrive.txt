@@ -1,0 +1,16 @@
+# Ustawienia programu ladujacego ASCII Empire - wersja dla pamieci USB i PRAWDZIWEGO komputera
+# Zasada: pozycja domyslna nie dotyka dyskow komputera, na ktorym jestesmy gosciem.
+tryb @TRYB@
+# Ile sekund menu czeka na klawisz
+czekaj 10
+# Pozycje menu: tytul = parametry startowe jadra
+pozycja Nowa gra (dyski komputera nietkniete) = nodisk
+pozycja Powolny start: dziennik do czytania i do zdjec = nodisk slow
+pozycja Ostroznie: bez dyskow, sieci i dzwieku, jeden procesor = nodisk nonet nosound nosmp
+pozycja Tryb bezpieczny: jak wyzej i bez USB = safe nosmp
+pozycja Stary uklad przerwan (PIC), bez dyskow = nodisk pic
+pozycja Bez wiadomosci MSI (przerwania liniami), bez dyskow = nodisk nomsi
+pozycja Z dyskiem SATA - TYLKO w maszynie wirtualnej =
+pozycja Pomiar: ekran bez zapisu laczonego, bez dyskow = nodisk nowc
+pozycja Dysk NVMe: tylko wizytowka, bez czytania danych = nodisk nvme
+# Moduly: plik z katalogu \ae oraz nazwa, pod ktora pozna go jadro

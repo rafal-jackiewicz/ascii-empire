@@ -1,0 +1,69 @@
+// --- PLIK: include/vfs.h ---
+// Wspólny Język: wirtualny system plików (VFS).
+// Reszta jądra zna tylko te kilka funkcji. To, czy plik leży na dysku w formacie FAT,
+// czy jest modułem wczytanym przez GRUB, wiedzą wyłącznie sterowniki systemów plików.
+#ifndef VFS_H_INCLUDED
+#define VFS_H_INCLUDED
+
+// Tryby otwarcia pliku (można je łączyć znakiem |)
+#define O_READ    1         // Będziemy czytać
+#define O_WRITE   2         // Będziemy pisać
+#define O_CREATE  4         // Jeśli pliku nie ma - utwórz go
+
+#define VFS_NAME_MAX   32   // Najdłuższa nazwa pliku (razem z zerem na końcu)
+#define VFS_MAX_FILES  32   // Tyle plików może być otwartych naraz w całym systemie
+
+// Jedna pozycja w katalogu
+typedef struct {
+    char name[VFS_NAME_MAX];
+    unsigned int size;
+    int is_directory;
+} DirEntry;
+
+typedef struct File File;
+typedef struct FileSystem FileSystem;
+
+// "Umowa" między VFS a sterownikiem systemu plików: tablica wskaźników na funkcje.
+// Każdy system plików dostarcza własny komplet. Ścieżki, które dostaje sterownik,
+// są liczone od jego punktu montowania (np. "/SAVE1.SAV", nie "/dysk/SAVE1.SAV").
+typedef struct {
+    int  (*open)(FileSystem* fs, const char* path, int flags, File* file);     // 1 = udało się
+    int  (*read)(File* file, void* buffer, unsigned int size);                 // Ile bajtów przeczytano
+    int  (*write)(File* file, const void* buffer, unsigned int size);          // Ile bajtów zapisano
+    void (*close)(File* file);
+    int  (*readdir)(FileSystem* fs, const char* path, int index, DirEntry* entry);  // 1 = jest taka pozycja
+} FileSystemOps;
+
+struct FileSystem {
+    const char* name;               // Nazwa do raportów ("fat16", "moduły")
+    const FileSystemOps* ops;       // Komplet funkcji tego systemu plików
+};
+
+// Otwarty plik. Pola 'position' i 'size' prowadzi VFS wspólnie ze sterownikiem,
+// a tablica 'data' należy w całości do sterownika (tam pamięta, gdzie plik leży).
+struct File {
+    int used;                       // 1 = to miejsce w tablicy jest zajęte
+    FileSystem* fs;                 // Który system plików obsługuje ten plik
+    int flags;                      // Tryb otwarcia (O_READ, O_WRITE...)
+    unsigned int position;          // Od którego bajtu nastąpi następny odczyt lub zapis
+    unsigned int size;              // Rozmiar pliku w bajtach
+    unsigned int data[6];           // Notatki sterownika
+};
+
+extern FileSystem modfs;         // System plików z modułów GRUB-a (plik modfs.c)
+
+void vfs_init();
+int  vfs_mount(const char* prefix, FileSystem* fs);     // Podpina system plików pod ścieżkę, np. "/dysk"
+
+// Interfejs dla reszty jądra. "Deskryptor" to mała liczba - numer miejsca w tablicy otwartych plików.
+int  vfs_open(const char* path, int flags);             // Zwraca deskryptor albo -1
+int  vfs_read(int fd, void* buffer, unsigned int size); // Zwraca liczbę przeczytanych bajtów albo -1
+int  vfs_write(int fd, const void* buffer, unsigned int size);
+int  vfs_close(int fd);
+int  vfs_size(int fd);                                  // Rozmiar otwartego pliku albo -1
+int  vfs_readdir(const char* path, int index, DirEntry* entry);    // 1 = jest pozycja nr 'index'
+
+void vfs_list(const char* path);                        // Wypisuje zawartość katalogu do dziennika
+unsigned char* vfs_load_file(const char* path, unsigned int* size);    // Cały plik do pamięci z malloc; 0 = błąd
+
+#endif

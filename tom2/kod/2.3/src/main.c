@@ -1,0 +1,261 @@
+// --- PLIK: src/main.c ---
+// Serce Imperium: inicjalizacja i pętla gry
+
+#include "io.h"
+#include "idt.h"
+#include "screen.h"
+#include "timer.h"
+#include "sound.h"
+#include "heap.h"
+#include "ata.h"
+#include "fat16.h"
+#include "pci.h"
+#include "pcnet.h"
+#include "udp.h"
+#include "map.h"
+#include "astar.h"
+#include "events.h"
+#include "keyboard.h"
+#include "mouse.h"
+#include "font.h"
+#include "game.h"
+#include "serial.h"
+#include "kprintf.h"
+#include "panic.h"
+
+volatile int gold = 100; // Skarbiec Wodza
+
+// Globalny stan gry. Zmienia go WYŁĄCZNIE pętla główna.
+GameState state;
+
+// Ostatnio zrekrutowana jednostka
+Unit* zrekrutowany_wojownik = 0;
+
+// SKARBIEC NA EKRANIE
+// Każda moneta w prawym górnym rogu to 50 sztuk złota (pokazujemy najwyżej 8 monet).
+void draw_gold() {
+    int coins = gold / 50;
+    for (int i = 0; i < coins && i < 8; i++) {
+        draw_symbol(1000 - i * 12, 20, font_Coin, 255, 215, 0);
+    }
+}
+
+#define CAPITAL_X 520
+#define CAPITAL_Y 300
+#define ENEMY_START_X 100
+#define ENEMY_START_Y 100
+
+// =====================================================================
+// SERCE IMPERIUM (Main - Pętla Główna Gry)
+// =====================================================================
+void main() {
+    // 0. Goniec z Wieściami: od tej chwili jądro może pisać dziennik na port szeregowy
+    serial_init();
+    kprintf("\n=== ASCII Empire: jądro startuje ===\n");
+
+    // 1. Zlokalizuj prawdziwy VRAM
+    unsigned int *lfb_pointer_address = (unsigned int *)0x5000;
+    vram = (volatile unsigned char *)(*lfb_pointer_address);
+
+    // 2. Sterta i Backbuffer: alokujemy wielki, ponad 2-megabajtowy blok RAM na nasz brudnopis!
+    init_heap();
+    backbuffer = (unsigned char*)malloc(screen_bytes);
+    kprintf("Ekran: bufor ramki pod adresem %p, brudnopis pod %p (%d bajtów)\n", vram, backbuffer, screen_bytes);
+
+    // 3. Recepcjonistka (PIC): przesunięcie numerów i wyciszenie wszystkich linii
+    port_byte_out(0x20, 0x11); port_byte_out(0xA0, 0x11);
+    port_byte_out(0x21, 0x20); port_byte_out(0xA1, 0x28);
+    port_byte_out(0x21, 0x04); port_byte_out(0xA1, 0x02);
+    port_byte_out(0x21, 0x01); port_byte_out(0xA1, 0x01);
+    port_byte_out(0x21, 0xFF); port_byte_out(0xA1, 0xFF);
+
+    // 4. Książka Procedur (IDT)
+    idt_reg.base = (unsigned int) &idt;
+    idt_reg.limit = 256 * sizeof(struct idt_entry) - 1;
+    exceptions_init();                     // Wyjątki procesora 0-31
+    set_idt_gate(32, (unsigned int)isr32); // Zegar
+    set_idt_gate(33, (unsigned int)isr33); // Klawiatura
+    set_idt_gate(44, (unsigned int)isr44); // Mysz
+    set_idt_gate(50, (unsigned int)isr50); // Dzwonek testowy
+    __asm__ volatile("lidt (%0)" : : "r" (&idt_reg));
+
+    // 5. Sprzęt: mysz, zegar, odblokowanie linii IRQ0, IRQ1, IRQ2 (kaskada) oraz IRQ12
+    mouse_init();
+    init_timer(100);
+    port_byte_out(0x21, 0xF8);
+    port_byte_out(0xA1, 0xEF);
+    __asm__ volatile("sti");
+
+    // 6. Dysk i sieć
+    ata_init();
+    init_fat16();      // Czy dysk jest sformatowany jako FAT16?
+    kprintf("Dysk: %s, system plików FAT16: %s\n", dysk_gotowy ? "wykryty" : "brak", fat_gotowy ? "tak" : "nie");
+    init_network();
+    if (siec_gotowa) {
+        if (!pcnet_start()) siec_gotowa = 0;
+    }
+    if (siec_gotowa) {
+        play_sound(600); sleep(5);
+        play_sound(800); sleep(5);
+        stop_sound();
+    }
+
+    // 7. Ustawienia startowe gry
+    kprintf("Sieć: %s", siec_gotowa ? "karta PCnet, MAC " : "brak karty\n");
+    if (siec_gotowa) kprintf("%02x:%02x:%02x:%02x:%02x:%02x\n", my_mac[0], my_mac[1], my_mac[2], my_mac[3], my_mac[4], my_mac[5]);
+    kprintf("Inicjalizacja zakończona po %u tyknięciach zegara. Zaczynamy grę!\n", global_ticks);
+
+    state.magic_number = 0x415343; // Magiczna pieczęć "ASC"
+    state.osadnik_x = 500;
+    state.osadnik_y = 300;
+    state.miasto_aktywne = 0;      // Gracz nie założył jeszcze własnego miasta
+
+    int osadnik_visible = 1;
+    unsigned int last_blink_tick = global_ticks;
+
+    // Barbarzyńca kontrolowany przez AI (zaczyna na północno-zachodnim krańcu kontynentu)
+    int enemy_x = ENEMY_START_X;
+    int enemy_y = ENEMY_START_Y;
+    unsigned int last_enemy_tick = global_ticks;
+
+    // MAGIA HARMONII ROZPOCZYNA SIĘ TUTAJ
+    while(1) {
+
+        // --- FAZA 1: PRZETWARZANIE LOGIKI I ZDARZEŃ ---
+        int event = pop_event(); // Ściągamy karteczkę od Kelnera
+        while (event != 0) {
+            if (event == EV_MOVE_UP    && state.osadnik_y >= 10)   state.osadnik_y -= 10;
+            if (event == EV_MOVE_DOWN  && state.osadnik_y <= 740)  state.osadnik_y += 10;
+            if (event == EV_MOVE_LEFT  && state.osadnik_x >= 10)   state.osadnik_x -= 10;
+            if (event == EV_MOVE_RIGHT && state.osadnik_x <= 1000) state.osadnik_x += 10;
+
+            if (event == EV_BUILD_CITY) {
+                // Nowe miasto powstaje tam, gdzie stoi Osadnik
+                state.miasto_x = state.osadnik_x;
+                state.miasto_y = state.osadnik_y;
+                state.miasto_aktywne = 1;
+                beep(1000, 15);
+            }
+            if (event == EV_RECRUIT) {
+                if (zrekrutowany_wojownik == 0) {
+                    zrekrutowany_wojownik = (Unit*) malloc(sizeof(Unit));
+                    zrekrutowany_wojownik->x = 540;
+                    zrekrutowany_wojownik->y = 300;
+                    zrekrutowany_wojownik->symbol_bitmap = font_S;
+                }
+                beep(400, 10);
+            }
+            if (event == EV_SAVE) {
+                int ok = save_game_fat16(&state);
+                kprintf("[%u] Zapis gry: %s (Osadnik %d,%d)\n", global_ticks, ok ? "OK" : "BŁĄD", state.osadnik_x, state.osadnik_y);
+                if (ok) beep(800, 10); else beep(150, 10);
+            }
+            if (event == EV_LOAD) {
+                int ok = load_game_fat16(&state);
+                kprintf("[%u] Odczyt gry: %s\n", global_ticks, ok ? "OK" : "BŁĄD");
+                if (ok) beep(1200, 10); else beep(150, 10);
+            }
+            if (event == EV_TRADE && siec_gotowa && gold >= 50) {
+                // Wysyłamy złoto w kopercie UDP/IP na adres rozgłoszeniowy 255.255.255.255
+                send_internet_trade_offer(0xFFFFFFFF);
+                kprintf("[%u] Wysłano 50 sztuk złota, w skarbcu zostało %d\n", global_ticks, gold);
+                beep(500, 10);
+            }
+
+            // Dwa klawisze do celowego wywracania systemu (test Kronik Klęski)
+            if (event == EV_TEST_DIV0) {
+                volatile int zero = 0;          // "volatile", żeby kompilator nie policzył tego za nas
+                kprintf("[%u] Test: dzielę przez zero...\n", global_ticks);
+                gold = gold / zero;
+            }
+            if (event == EV_TEST_UD) {
+                kprintf("[%u] Test: wykonuję nieistniejący rozkaz...\n", global_ticks);
+                __asm__ volatile("ud2");        // Rozkaz, który z definicji nie istnieje
+            }
+
+            event = pop_event(); // Bierzemy następną karteczkę, dopóki są
+        }
+
+        // Poczta przychodząca (Polling koszyka Rx)
+        if (siec_gotowa && (rx_desc.status & 0x80000000) == 0) {
+            int received_gold = receive_internet_trade_offer();
+            if (received_gold > 0) {
+                kprintf("[%u] Odebrano %d sztuk złota z sieci\n", global_ticks, received_gold);
+                gold += received_gold;   // SĄSIAD PRZYSŁAŁ ZŁOTO!
+                beep(1500, 15);
+            }
+            rx_desc.msg_len = 0;
+            rx_desc.status = pcnet_desc_status(RX_BUFFER_SIZE, 0);
+        }
+
+        // Obsługa czasu: uciszanie dźwięku i animacja migania (co pół sekundy = 50 tyknięć zegara)
+        update_sound();
+        if (global_ticks - last_blink_tick >= 50) {
+            osadnik_visible = !osadnik_visible;
+            last_blink_tick = global_ticks;
+        }
+
+        // --- FAZA 2: RYSOWANIE W UKRYCIU (ZA KURTYNĄ) ---
+        // Krok A: Zawsze najpierw wyczyść cały ukryty brudnopis (Namaluj czysty Ocean)...
+        clear_backbuffer();
+
+        // ...a na nim kontynent
+        draw_land();
+
+        // SZTUCZNA INTELIGENCJA: co pół sekundy (50 tyknięć zegara) Barbarzyńca robi jeden krok
+        // w stronę Stolicy. A* uruchamiamy właśnie TERAZ: na brudnopisie jest sam teren
+        // (ocean + ląd), więc badanie kolorów pikseli nie pomyli jednostek z przeszkodami.
+        if (global_ticks - last_enemy_tick >= 50) {
+            last_enemy_tick = global_ticks;
+
+            if (calculate_heuristic(enemy_x, enemy_y, CAPITAL_X, CAPITAL_Y) < 100) {
+                // Barbarzyńca dobił do bram Stolicy! Ostrzegawczy pomruk i powrót na start.
+                kprintf("[%u] Barbarzyńca dotarł do Stolicy!\n", global_ticks);
+                beep(200, 30);
+                enemy_x = ENEMY_START_X;
+                enemy_y = ENEMY_START_Y;
+            } else {
+                int next_x, next_y;
+                if (find_path_astar(enemy_x, enemy_y, CAPITAL_X, CAPITAL_Y, &next_x, &next_y)) {
+                    enemy_x = next_x;
+                    enemy_y = next_y;
+                }
+            }
+        }
+
+        // Krok B: Narysuj obiekty na Oceanie w brudnopisie
+        draw_symbol(CAPITAL_X, CAPITAL_Y, font_City, 255, 255, 255); // Stolica
+
+        if (state.miasto_aktywne) { // Miasto założone przez gracza
+            draw_symbol(state.miasto_x, state.miasto_y, font_City, 255, 255, 255);
+        }
+
+        if (zrekrutowany_wojownik != 0) { // Pomarańczowy Wojownik ze sterty
+            draw_symbol(zrekrutowany_wojownik->x, zrekrutowany_wojownik->y,
+                        zrekrutowany_wojownik->symbol_bitmap, 255, 100, 50);
+        }
+
+        if (osadnik_visible) { // Migający Osadnik w aktualnej pozycji
+            draw_symbol(state.osadnik_x, state.osadnik_y, font_S, 255, 255, 0);
+        }
+
+        // Rysujemy krwiożercze AI na czerwono!
+        draw_symbol(enemy_x, enemy_y, font_Enemy, 255, 0, 0);
+
+        if (siec_gotowa) { // Ikona sieci
+            draw_symbol(20, 20, font_Network, 255, 0, 255);
+        }
+
+        draw_gold(); // Skarbiec
+
+        // Zawsze rysuj Mysz NA SAMEJ GÓRZE wszystkiego
+        draw_symbol(mouse_x, mouse_y, font_Cursor, 0, 255, 0);
+
+        // --- FAZA 3: PODNIESIENIE KURTYNY ---
+        // Wszystko narysowane na brudnopisie? Skopiuj to naraz na monitor!
+        swap_buffers();
+
+        // Krótka drzemka: czekamy na następne tyknięcie zegara (najwyżej 100 klatek na sekundę)
+        sleep(1);
+    }
+}

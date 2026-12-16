@@ -1,0 +1,34 @@
+// --- PLIK: include/events.h ---
+#ifndef EVENTS_H_INCLUDED
+#define EVENTS_H_INCLUDED
+
+// Kody zdarzeń (Nasze "zamówienia")
+#define EV_MOVE_UP 1
+#define EV_MOVE_DOWN 2
+#define EV_MOVE_LEFT 3
+#define EV_MOVE_RIGHT 4
+#define EV_BUILD_CITY 5
+#define EV_RECRUIT 6
+#define EV_SAVE 7
+#define EV_LOAD 8
+#define EV_TRADE 9
+#define EV_TEST_DIV0 10   // Klawisz 0: celowe dzielenie przez zero
+#define EV_TEST_UD 11     // Klawisz U: celowy nieznany rozkaz
+#define EV_TEST_PMM 12    // Klawisz M: test zarządcy ramek
+#define EV_TEST_VMM 13    // Klawisz P: jedna ramka pod dwoma adresami
+#define EV_TEST_HEAP 15   // Klawisz F: test obciążeniowy sterty
+#define EV_HORDE 16       // Klawisz H: pobór 300 wojowników
+#define EV_DISBAND 17     // Klawisz X: rozpuszczenie armii
+#define EV_TEST_OVERFLOW 18  // Klawisz O: celowe przepełnienie bufora
+#define EV_TEST_DOUBLE 19    // Klawisz D: celowe podwójne zwolnienie
+#define EV_GREEDY 20      // Klawisz Z: wątek-zachłanny, który nie oddaje procesora
+#define EV_INVADE 21      // Klawisz J: najazd Barbarzyńców
+#define EV_AI_MODE 22     // Klawisz G: A* w wątku / w pętli gry
+#define EV_TAXES 23       // Klawisz K: pobór podatków (pokaz wyścigu)
+#define EV_DEADLOCK 24    // Klawisz Y: pokaz zakleszczenia
+#define EV_TEST_NULL 14   // Klawisz N: celowy zapis przez pusty wskaźnik
+
+void push_event(int event_id);   // Wołają przerwania
+int pop_event();                 // Woła pętla gry; 0 = brak zdarzeń
+
+#endif

@@ -1,0 +1,8 @@
+# Scenariusz gry ASCII Empire. Ten plik mozna edytowac zwyklym edytorem tekstu.
+# Kazda linia to klucz=wartosc; linie zaczynajace sie od # sa pomijane.
+nazwa=Zlota Era
+zloto=250
+osadnik_x=523
+osadnik_y=498
+wojownicy=12
+ziarno=0

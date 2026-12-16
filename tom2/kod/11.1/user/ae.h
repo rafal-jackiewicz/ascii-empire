@@ -1,0 +1,61 @@
+// --- PLIK: user/ae.h ---
+// Elementarz Poddanego: wszystko, z czego może korzystać program użytkownika.
+// Część pierwsza to cienkie opakowania wywołań systemowych (jedna linia każde),
+// część druga - funkcje biblioteki libae.a, które działają w całości po stronie programu.
+#ifndef AE_H_INCLUDED
+#define AE_H_INCLUDED
+
+#include "sysnum.h"
+
+// ---------------------------------------------------------------------
+// CZĘŚĆ 1: ROZMOWA Z JĄDREM
+// Umowa: numer usługi w EAX, argumenty w EBX, ECX, EDX; wynik wraca w EAX.
+// ---------------------------------------------------------------------
+static inline int syscall(int number, int a, int b, int c) {
+    int result;
+    __asm__ volatile("int $0x80"
+                     : "=a" (result)
+                     : "a" (number), "b" (a), "c" (b), "d" (c)
+                     : "memory");
+    return result;
+}
+
+static inline void ae_log(const char* text)   { syscall(SYS_LOG, (int)text, 0, 0); }
+static inline void ae_sleep(int ticks)        { syscall(SYS_SLEEP, ticks, 0, 0); }
+static inline int  ae_look(int dx, int dy)    { return syscall(SYS_LOOK, dx, dy, 0); }
+static inline int  ae_move(int direction)     { return syscall(SYS_MOVE, direction, 0, 0); }
+static inline int  ae_build(void)             { return syscall(SYS_BUILD, 0, 0, 0); }
+static inline void ae_where(int* x, int* y)   { syscall(SYS_WHERE, (int)x, (int)y, 0); }
+static inline unsigned int ae_ticks(void)     { return (unsigned int)syscall(SYS_TICKS, 0, 0, 0); }
+static inline void ae_exit(int code)          { syscall(SYS_EXIT, code, 0, 0); while (1) { } }
+static inline int  ae_spawn(const char* name) { return syscall(SYS_SPAWN, (int)name, 0, 0); }
+static inline int  ae_wait(int pid)           { return syscall(SYS_WAIT, pid, 0, 0); }
+static inline void ae_announce(const char* t) { syscall(SYS_ANNOUNCE, (int)t, 0, 0); }
+
+// Notatnik: strona pamięci, którą jądro daje każdemu programowi pod tym samym adresem
+#define AE_NOTEBOOK ((volatile unsigned int*)0x00800000)
+
+// ---------------------------------------------------------------------
+// CZĘŚĆ 2: BIBLIOTEKA (pliki user/lib/*.c)
+// Te funkcje nie potrzebują jądra - to zwykły kod, tyle że wspólny dla wszystkich programów.
+// ---------------------------------------------------------------------
+
+// Napisy i pamięć
+int   ae_strlen(const char* text);
+void  ae_memset(void* destination, int value, unsigned int size);
+
+// Formatowanie jak w printf: %d %u %x %s %c %%
+int   ae_snprintf(char* buffer, int size, const char* format, ...);
+void  ae_printf(const char* format, ...);       // Formatuje i wysyła do dziennika jądra (SYS_LOG)
+
+// Liczby pseudolosowe (ziarno ustawia się samo przy pierwszym użyciu - z zegara systemu)
+unsigned int ae_random(void);
+int   ae_random_below(int limit);               // Liczba z zakresu 0 .. limit-1
+
+// Pomocnicy do chodzenia po mapie
+extern const int ae_step_x[4];                  // O ile zmienia się x przy ruchu w kierunku 0-3
+extern const int ae_step_y[4];                  // O ile zmienia się y
+int   ae_can_enter(int direction);              // Czy pole w tym kierunku nadaje się do wejścia?
+int   ae_abs(int value);
+
+#endif

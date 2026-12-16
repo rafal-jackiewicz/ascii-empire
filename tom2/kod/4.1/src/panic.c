@@ -1,0 +1,137 @@
+// --- PLIK: src/panic.c ---
+// Kroniki Klęski: obsługa wyjątków procesora i ekran awarii
+
+#include "io.h"
+#include "idt.h"
+#include "screen.h"
+#include "text.h"
+#include "kprintf.h"
+#include "sound.h"
+#include "panic.h"
+
+// Granice stosu jądra (plik kernel_entry.asm)
+extern char stack_bottom[], stack_top[];
+
+// Adresy 32 "łapaczy" wyjątków z pliku interrupts.asm
+extern unsigned int exception_stubs[32];
+
+// Nazwy wyjątków procesora x86 (numery 0-31 zastrzegł Intel)
+static const char* exception_names[32] = {
+    "Dzielenie przez zero",                  //  0  #DE
+    "Pułapka debuggera",                     //  1  #DB
+    "Przerwanie niemaskowalne (NMI)",        //  2
+    "Punkt wstrzymania (breakpoint)",        //  3  #BP
+    "Przepełnienie (overflow)",              //  4  #OF
+    "Przekroczenie zakresu (bound)",         //  5  #BR
+    "Nieznany rozkaz procesora",             //  6  #UD
+    "Koprocesor niedostępny",                //  7  #NM
+    "Podwójny błąd",                         //  8  #DF
+    "Przekroczenie segmentu koprocesora",    //  9
+    "Błędny segment TSS",                    // 10  #TS
+    "Segment nieobecny",                     // 11  #NP
+    "Błąd segmentu stosu",                   // 12  #SS
+    "Naruszenie ochrony (General Protection)", // 13  #GP
+    "Błąd strony (Page Fault)",              // 14  #PF
+    "Zarezerwowany",                         // 15
+    "Błąd koprocesora x87",                  // 16  #MF
+    "Błąd wyrównania",                       // 17  #AC
+    "Błąd sprzętowy (Machine Check)",        // 18  #MC
+    "Błąd obliczeń SIMD",                    // 19  #XM
+    "Wyjątek wirtualizacji",                 // 20  #VE
+    "Błąd ochrony przepływu sterowania",     // 21  #CP
+    "Zarezerwowany", "Zarezerwowany", "Zarezerwowany", "Zarezerwowany",
+    "Zarezerwowany", "Zarezerwowany", "Zarezerwowany", "Zarezerwowany",
+    "Zarezerwowany", "Zarezerwowany"
+};
+
+void exceptions_init() {
+    for (int i = 0; i < 32; i++) {
+        set_idt_gate(i, exception_stubs[i]);
+    }
+}
+
+// Jedna linia raportu: trafia jednocześnie na port szeregowy i na ekran
+static int report_y;
+static void report(const char* format, ...) {
+    char line[128];
+    va_list args;
+    va_start(args, format);
+    kvsnprintf(line, sizeof(line), format, args);
+    va_end(args);
+
+    kprintf("%s\n", line);
+    draw_text(40, report_y, line, 255, 255, 255);
+    report_y += 20;
+}
+
+// Przygotowanie ekranu awarii: ciemnoczerwone tło i tytuł
+static void panic_screen_begin() {
+    __asm__ volatile("cli");     // Od teraz nic nie może nam przerwać
+    stop_sound();
+
+    // Jeśli awaria nastąpiła, zanim powstał brudnopis, rysujemy wprost po ekranie
+    if (backbuffer == 0) backbuffer = (unsigned char*)vram;
+
+    fill_rect(0, 0, SCREEN_W, SCREEN_H, 110, 0, 0);
+    draw_text(40, 40, "=== KRONIKI KLĘSKI ===", 255, 215, 0);
+    kprintf("\n=== KRONIKI KLĘSKI ===\n");
+    report_y = 80;
+}
+
+// Zakończenie: pokazujemy raport i zatrzymujemy procesor na zawsze
+static void panic_screen_end() {
+    report_y += 20;
+    report("System został zatrzymany. Uruchom maszynę ponownie.");
+    swap_buffers();
+    while (1) {
+        __asm__ volatile("hlt");
+    }
+}
+
+// Ślad stosu: wędrujemy po łańcuchu zapisanych rejestrów EBP.
+// Przy naszych opcjach kompilacji funkcja w C zaczyna się od "push ebp; mov ebp, esp", więc pod adresem [EBP]
+// leży EBP funkcji wywołującej, a pod [EBP+4] - adres powrotu do niej.
+// Parametr 'eip' to adres, od którego zaczynamy raport (0 = pomiń).
+static void report_stack_trace(unsigned int eip, unsigned int ebp) {
+    report("Ślad stosu (nazwy funkcji poda polecenie: addr2line -f -e build/kernel.elf ADRES):");
+    if (eip != 0) report("    tu nastąpił wyjątek:  %p", eip);
+    for (int depth = 0; depth < 8; depth++) {
+        // Poprawny EBP musi wskazywać w głąb stosu jądra; wszystko inne to uszkodzony łańcuch
+        if (ebp < (unsigned int)stack_bottom || ebp >= (unsigned int)stack_top || (ebp & 3) != 0) break;
+        unsigned int* frame = (unsigned int*)ebp;
+        unsigned int return_address = frame[1];
+        if (return_address == 0) break;
+        report("    wywołane z:           %p", return_address);
+        ebp = frame[0];
+    }
+}
+
+// Tu lądują wszystkie 32 wyjątki procesora
+void exception_handler_c(ExceptionFrame* f) {
+    panic_screen_begin();
+
+    report("Wyjątek nr %d: %s", f->int_no, exception_names[f->int_no & 31]);
+    report("Kod błędu: 0x%08x", f->err_code);
+    report_y += 10;
+    report("Procesor zatrzymał się na instrukcji pod adresem EIP = 0x%08x", f->eip);
+    report_y += 10;
+    report("EAX=%08x  EBX=%08x  ECX=%08x  EDX=%08x", f->eax, f->ebx, f->ecx, f->edx);
+    report("ESI=%08x  EDI=%08x  EBP=%08x  ESP=%08x", f->esi, f->edi, f->ebp, f->esp_before_pusha + 20);
+    report("CS=%04x  EFLAGS=%08x", f->cs, f->eflags);
+    report_y += 10;
+    report_stack_trace(f->eip, f->ebp);
+
+    panic_screen_end();
+}
+
+// Zatrzymanie na własne życzenie jądra ("tego się nie da naprawić")
+void panic(const char* message) {
+    unsigned int ebp;
+    __asm__ volatile("mov %%ebp, %0" : "=r" (ebp));
+
+    panic_screen_begin();
+    report("Panika jądra: %s", message);
+    report_y += 10;
+    report_stack_trace(0, ebp);
+    panic_screen_end();
+}

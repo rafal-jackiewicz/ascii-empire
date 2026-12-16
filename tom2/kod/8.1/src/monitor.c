@@ -1,0 +1,67 @@
+// --- PLIK: src/monitor.c ---
+// Monitor wątków (mała tabelka w lewym górnym rogu ekranu) i komunikaty dla gracza
+
+#include "screen.h"
+#include "text.h"
+#include "kprintf.h"
+#include "task.h"
+#include "timer.h"
+#include "irq.h"
+#include "monitor.h"
+
+#define PANEL_X 8
+#define PANEL_Y 32
+#define PANEL_ROWS 12
+
+void draw_task_panel() {
+    static const char* state_names[] = { "gotowy", "DZIAŁA", "martwy", "śpi" };
+    TaskInfo tasks[PANEL_ROWS];
+    int count = task_snapshot(tasks, PANEL_ROWS);
+
+    fill_rect(PANEL_X, PANEL_Y, 296, 20 + count * 16, 20, 20, 40);
+    draw_text(PANEL_X + 8, PANEL_Y + 2, "nr wątek          stan    procesor", 255, 215, 0);
+    for (int i = 0; i < count; i++) {
+        char line[48];
+        ksnprintf(line, sizeof(line), "%2u %-14s %-7s %6u%%", tasks[i].id, tasks[i].name,
+                  state_names[tasks[i].state], tasks[i].cpu_percent);
+        draw_text(PANEL_X + 8, PANEL_Y + 18 + i * 16, line, 255, 255, 255);
+    }
+}
+
+// KOMUNIKAT DLA GRACZA
+// Pisze go dowolny wątek, a rysuje pętla gry - więc treść i termin ważności
+// podmieniamy przy zamkniętych drzwiach, żeby gra nie narysowała połowy starego napisu
+// sklejonej z połową nowego.
+static char message_text[112];
+static unsigned int message_until = 0;
+
+void game_message(const char* format, ...) {
+    char text[112];
+    va_list args;
+    va_start(args, format);
+    kvsnprintf(text, sizeof(text), format, args);
+    va_end(args);
+
+    unsigned int flags = irq_save();
+    for (unsigned int i = 0; i < sizeof(text); i++) message_text[i] = text[i];
+    message_until = global_ticks + 800;
+    irq_restore(flags);
+}
+
+void draw_game_message() {
+    char text[112];
+    unsigned int flags = irq_save();
+    int visible = (int)(message_until - global_ticks) > 0;
+    for (unsigned int i = 0; i < sizeof(text); i++) text[i] = message_text[i];
+    irq_restore(flags);
+    if (!visible) return;
+
+    // Szerokość napisu w znakach (polskie litery to dwa bajty - drugiego nie liczymy)
+    int length = 0;
+    for (const char* c = text; *c != 0; c++) {
+        if (((unsigned char)*c & 0xC0) != 0x80) length++;
+    }
+    int x = (SCREEN_W - length * 8) / 2;
+    fill_rect(x - 12, 4, length * 8 + 24, 24, 20, 20, 40);
+    draw_text(x, 8, text, 255, 215, 0);
+}

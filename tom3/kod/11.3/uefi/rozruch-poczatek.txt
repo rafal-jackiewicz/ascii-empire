@@ -1,0 +1,11 @@
+# Ustawienia programu ladujacego ASCII Empire (odpowiednik pliku grub.cfg)
+# Tryb graficzny: rozmiar (np. 1024x768) albo slowo "firmware" lub "najwiekszy"
+tryb @TRYB@
+# Ile sekund menu czeka na klawisz
+czekaj @CZEKAJ@
+# Pozycje menu: tytul = parametry startowe jadra
+pozycja Nowa gra =
+pozycja Tryb bezpieczny (bez dysku i sieci) = safe
+pozycja Tryb zgodnosci (stary uklad przerwan PIC) = pic
+pozycja Adres sieciowy na stale, bez DHCP = nodhcp
+# Moduly: plik z katalogu \ae oraz nazwa, pod ktora pozna go jadro

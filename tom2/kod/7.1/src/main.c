@@ -1,0 +1,449 @@
+// --- PLIK: src/main.c ---
+// Serce Imperium: inicjalizacja i pętla gry
+
+#include "io.h"
+#include "idt.h"
+#include "screen.h"
+#include "timer.h"
+#include "sound.h"
+#include "heap.h"
+#include "ata.h"
+#include "fat16.h"
+#include "pci.h"
+#include "pcnet.h"
+#include "udp.h"
+#include "map.h"
+#include "astar.h"
+#include "events.h"
+#include "keyboard.h"
+#include "mouse.h"
+#include "font.h"
+#include "game.h"
+#include "serial.h"
+#include "kprintf.h"
+#include "panic.h"
+#include "multiboot.h"
+#include "memory.h"
+#include "text.h"
+#include "pmm.h"
+#include "vmm.h"
+#include "slab.h"
+#include "units.h"
+#include "task.h"
+#include "beacons.h"
+
+volatile int gold = 100; // Skarbiec Wodza
+
+// Globalny stan gry. Zmienia go WYŁĄCZNIE pętla główna.
+GameState state;
+
+// SKARBIEC NA EKRANIE
+// Każda moneta w prawym górnym rogu to 50 sztuk złota (pokazujemy najwyżej 8 monet).
+void draw_gold() {
+    int coins = gold / 50;
+    for (int i = 0; i < coins && i < 8; i++) {
+        draw_symbol(1000 - i * 12, 8, font_Coin, 255, 215, 0);
+    }
+}
+
+// Od tego rozdziału wszystkie pozycje to numery PÓL mapy świata, a nie piksele ekranu
+#define CAPITAL_X 520
+#define CAPITAL_Y 500
+#define ENEMY_START_X 500
+#define ENEMY_START_Y 488
+
+// =====================================================================
+// SERCE IMPERIUM (Main - Pętla Główna Gry)
+// =====================================================================
+
+// WĄTEK-ZACHŁANNY (klawisz Z): przez trzy sekundy liczy i ani razu nie oddaje procesora.
+// Tak zachowuje się każdy program, który "na chwilę" wpadł w długą pętlę.
+static void greedy_thread(void* arg) {
+    (void)arg;
+    unsigned int end_tick = global_ticks + 300;
+    volatile unsigned int work = 0;
+    while (global_ticks < end_tick) {
+        work++;                         // Udajemy ciężkie obliczenia
+    }
+}
+
+// Tryb bezpieczny: gra startuje bez dysku i bez sieci (parametr "safe" w menu GRUB-a)
+int safe_mode = 0;
+
+// Czy w napisie z parametrami startowymi występuje podane słowo (oddzielone spacjami)?
+static int cmdline_has(const char* cmdline, const char* word) {
+    const char* p = cmdline;
+    while (*p != 0) {
+        while (*p == ' ') p++;                      // Pomijamy odstępy
+        const char* w = word;
+        while (*w != 0 && *p == *w) { p++; w++; }   // Porównujemy litera po literze
+        if (*w == 0 && (*p == ' ' || *p == 0)) return 1;
+        while (*p != 0 && *p != ' ') p++;           // Przeskakujemy do końca tego słowa
+    }
+    return 0;
+}
+
+void main(unsigned int magic, MultibootInfo* mbi) {
+    // 0. Goniec z Wieściami: od tej chwili jądro może pisać dziennik na port szeregowy
+    serial_init();
+    kprintf("\n=== ASCII Empire: jądro startuje ===\n");
+
+    // 1. Kto nas wczytał? Program zgodny z Multiboot zostawia w EAX umówioną liczbę.
+    if (magic != MULTIBOOT_BOOTLOADER_MAGIC) {
+        kprintf("BŁĄD: jądro nie zostało wczytane przez program zgodny z Multiboot (EAX=%p)\n", magic);
+        return;     // Wracamy do kernel_entry.asm, który zatrzyma procesor
+    }
+    // Kod startowy odwzorował tylko pierwsze 4 MB pamięci. GRUB trzyma swoje struktury
+    // nisko; dwie największe (informacje startowe i mapę pamięci) sprawdzamy, zamiast zgadywać.
+    if (V2P(mbi) >= 0x400000 - sizeof(MultibootInfo) || mbi->mmap_addr + mbi->mmap_length >= 0x400000) {
+        kprintf("BŁĄD: informacje od programu rozruchowego leżą powyżej 4 MB\n");
+        return;
+    }
+    if (mbi->flags & MBI_FLAG_LOADER_NAME) {
+        kprintf("Program rozruchowy: %s\n", (const char*)P2V(mbi->boot_loader_name));
+    }
+
+    // 2. Ekran: adres i parametry bufora ramki dostajemy od GRUB-a (koniec z "kartką" pod 0x5000)
+    if (!(mbi->flags & MBI_FLAG_FRAMEBUFFER)) {
+        kprintf("BŁĄD: program rozruchowy nie ustawił trybu graficznego\n");
+        return;
+    }
+    kprintf("Ekran: %ux%u, %u bitów na piksel, %u bajtów na linię, adres %p\n",
+            mbi->framebuffer_width, mbi->framebuffer_height, mbi->framebuffer_bpp,
+            mbi->framebuffer_pitch, (unsigned int)mbi->framebuffer_addr);
+    unsigned int framebuffer_physical = (unsigned int)mbi->framebuffer_addr;
+
+    // Nasz silnik graficzny zakłada na sztywno 1024x768 i 3 bajty na piksel
+    if (mbi->framebuffer_width != SCREEN_W || mbi->framebuffer_height != SCREEN_H ||
+        mbi->framebuffer_bpp != 8 * BYTES_PER_PIXEL ||
+        mbi->framebuffer_pitch != SCREEN_W * BYTES_PER_PIXEL) {
+        kprintf("BŁĄD: gra wymaga trybu %dx%dx%d\n", SCREEN_W, SCREEN_H, 8 * BYTES_PER_PIXEL);
+        return;
+    }
+
+    // 3. Parametry startowe: słowa dopisane w menu GRUB-a za nazwą pliku jądra
+    if (mbi->flags & MBI_FLAG_CMDLINE) {
+        const char* cmdline = (const char*)P2V(mbi->cmdline);
+        kprintf("Parametry startowe: \"%s\"\n", cmdline);
+        safe_mode = cmdline_has(cmdline, "safe");
+    }
+    if (safe_mode) kprintf("TRYB BEZPIECZNY: pomijam dysk i sieć\n");
+
+    // 4. Spis Ziem i Księgi Katastralne: mapa pamięci trafia do zarządcy ramek.
+    // UWAGA: robimy to PRZED pierwszym przydziałem pamięci - struktury GRUB-a leżą
+    // w pamięci, której nikt dla nich nie zarezerwował, i ktoś mógłby je zamazać.
+    if (!memory_map_init(mbi)) {
+        kprintf("BŁĄD: nie wiem, ile jest pamięci - nie mogę nią zarządzać\n");
+        return;
+    }
+    pmm_init(mbi);
+
+    // Wielka Iluzja: docelowe tablice stron. Dopiero teraz ekran dostaje adres wirtualny.
+    vram = (volatile unsigned char *)vmm_init(framebuffer_physical, screen_bytes);
+
+    // Sterta: nowy Geodeta sam bierze ramki od zarządcy, kiedy ich potrzebuje
+    init_heap();
+
+    // Rozdwojenie Jaźni: dotychczasowy przebieg jądra staje się wątkiem nr 0
+    tasking_init();
+
+    // Koszary dla jednostek + szybki wyścig "koszary kontra malloc" do dziennika
+    units_init();
+    slab_benchmark();
+
+    backbuffer = (unsigned char*)malloc(screen_bytes);
+    if (backbuffer == 0) panic("Za mało pamięci RAM na brudnopis ekranu (potrzeba ok. 2,5 MB)");
+    kprintf("Ekran: bufor ramki pod adresem %p, brudnopis pod %p (%d bajtów)\n", vram, backbuffer, screen_bytes);
+
+    // 5. Recepcjonistka (PIC): przesunięcie numerów i wyciszenie wszystkich linii
+    port_byte_out(0x20, 0x11); port_byte_out(0xA0, 0x11);
+    port_byte_out(0x21, 0x20); port_byte_out(0xA1, 0x28);
+    port_byte_out(0x21, 0x04); port_byte_out(0xA1, 0x02);
+    port_byte_out(0x21, 0x01); port_byte_out(0xA1, 0x01);
+    port_byte_out(0x21, 0xFF); port_byte_out(0xA1, 0xFF);
+
+    // 6. Książka Procedur (IDT)
+    idt_reg.base = (unsigned int) &idt;
+    idt_reg.limit = 256 * sizeof(struct idt_entry) - 1;
+    exceptions_init();                     // Wyjątki procesora 0-31
+    set_idt_gate(32, (unsigned int)isr32); // Zegar
+    set_idt_gate(33, (unsigned int)isr33); // Klawiatura
+    set_idt_gate(44, (unsigned int)isr44); // Mysz
+    set_idt_gate(50, (unsigned int)isr50); // Dzwonek testowy
+    __asm__ volatile("lidt (%0)" : : "r" (&idt_reg));
+
+    // 7. Sprzęt: mysz, zegar, odblokowanie linii IRQ0, IRQ1, IRQ2 (kaskada) oraz IRQ12
+    mouse_init();
+    init_timer(100);
+    port_byte_out(0x21, 0xF8);
+    port_byte_out(0xA1, 0xEF);
+    __asm__ volatile("sti");
+
+    stopwatch_calibrate();              // Ile cykli procesora ma milisekunda?
+
+    // Wielka Mapa: milion pól, ale ani jednej ramki na zapas (patrz map.c)
+    world_init();
+
+    // 8. Dysk i sieć
+    if (!safe_mode) {
+        ata_init();
+        init_fat16();      // Czy dysk jest sformatowany jako FAT16?
+    }
+    kprintf("Dysk: %s, system plików FAT16: %s\n", dysk_gotowy ? "wykryty" : "brak", fat_gotowy ? "tak" : "nie");
+    if (!safe_mode) init_network();
+    if (siec_gotowa) {
+        if (!pcnet_start()) siec_gotowa = 0;
+    }
+    if (siec_gotowa) {
+        play_sound(600); sleep(5);
+        play_sound(800); sleep(5);
+        stop_sound();
+    }
+
+    // 9. Ustawienia startowe gry
+    kprintf("Sieć: %s", siec_gotowa ? "karta PCnet, MAC " : "brak karty\n");
+    if (siec_gotowa) kprintf("%02x:%02x:%02x:%02x:%02x:%02x\n", my_mac[0], my_mac[1], my_mac[2], my_mac[3], my_mac[4], my_mac[5]);
+    kprintf("Inicjalizacja zakończona po %u tyknięciach zegara. Zaczynamy grę!\n", global_ticks);
+
+    state.magic_number = 0x415343; // Magiczna pieczęć "ASC"
+    state.osadnik_x = CAPITAL_X - 2;
+    state.osadnik_y = CAPITAL_Y;
+    state.miasto_aktywne = 0;      // Gracz nie założył jeszcze własnego miasta
+
+    int osadnik_visible = 1;
+    unsigned int last_blink_tick = global_ticks;
+
+    // Barbarzyńca kontrolowany przez AI (zaczyna na północno-zachodnim krańcu kontynentu)
+    int enemy_x = ENEMY_START_X;
+    int enemy_y = ENEMY_START_Y;
+    unsigned int last_enemy_tick = global_ticks;
+    unsigned int last_wander_tick = global_ticks;
+
+    // Trzy wieże sygnałowe: trzy nowe wątki
+    beacons_start(CAPITAL_X, CAPITAL_Y);
+
+    // Pomiar płynności: najdłuższa klatka z ostatnich pięciu sekund
+    unsigned long long frame_start = read_cycle_counter();
+    unsigned int longest_frame_ms = 0, shown_frame_ms = 0;
+    unsigned int frame_window_tick = global_ticks;
+
+    // MAGIA HARMONII ROZPOCZYNA SIĘ TUTAJ
+    while(1) {
+        // Ile trwała poprzednia klatka (razem z czasem, który zabrały inne wątki)?
+        unsigned int frame_ms = stopwatch_ms(frame_start);
+        frame_start = read_cycle_counter();
+        if (frame_ms > longest_frame_ms) longest_frame_ms = frame_ms;
+        if (global_ticks - frame_window_tick >= 500) {
+            kprintf("[%u] Najdłuższa klatka w ostatnich 5 s: %u ms\n", global_ticks, longest_frame_ms);
+            shown_frame_ms = longest_frame_ms;
+            longest_frame_ms = 0;
+            frame_window_tick = global_ticks;
+        }
+
+        // --- FAZA 1: PRZETWARZANIE LOGIKI I ZDARZEŃ ---
+        int event = pop_event(); // Ściągamy karteczkę od Kelnera
+        while (event != 0) {
+            // Ruch Osadnika: o jedno pole, i tylko tam, gdzie da się wejść
+            int step_x = 0, step_y = 0;
+            if (event == EV_MOVE_UP)    step_y = -1;
+            if (event == EV_MOVE_DOWN)  step_y = 1;
+            if (event == EV_MOVE_LEFT)  step_x = -1;
+            if (event == EV_MOVE_RIGHT) step_x = 1;
+            if ((step_x != 0 || step_y != 0) && is_walkable(state.osadnik_x + step_x, state.osadnik_y + step_y)) {
+                state.osadnik_x += step_x;
+                state.osadnik_y += step_y;
+                camera_show(state.osadnik_x, state.osadnik_y);   // Kamera idzie za Osadnikiem
+            }
+
+            if (event == EV_BUILD_CITY) {
+                // Nowe miasto powstaje tam, gdzie stoi Osadnik
+                state.miasto_x = state.osadnik_x;
+                state.miasto_y = state.osadnik_y;
+                state.miasto_aktywne = 1;
+                beep(1000, 15);
+            }
+            if (event == EV_RECRUIT) {
+                // Każde naciśnięcie R to nowy wojownik przy bramie Stolicy
+                unit_recruit(CAPITAL_X + 1, CAPITAL_Y);
+                beep(400, 10);
+            }
+            if (event == EV_HORDE) {
+                units_recruit_horde(300, CAPITAL_X, CAPITAL_Y);   // Pospolite ruszenie!
+                beep(400, 10);
+            }
+            if (event == EV_DISBAND) units_disband();
+            if (event == EV_SAVE) {
+                int ok = save_game_fat16(&state);
+                kprintf("[%u] Zapis gry: %s (Osadnik %d,%d)\n", global_ticks, ok ? "OK" : "BŁĄD", state.osadnik_x, state.osadnik_y);
+                if (ok) beep(800, 10); else beep(150, 10);
+            }
+            if (event == EV_LOAD) {
+                int ok = load_game_fat16(&state);
+                kprintf("[%u] Odczyt gry: %s\n", global_ticks, ok ? "OK" : "BŁĄD");
+                if (ok) camera_show(state.osadnik_x, state.osadnik_y);
+                if (ok) beep(1200, 10); else beep(150, 10);
+            }
+            if (event == EV_TRADE && siec_gotowa && gold >= 50) {
+                // Wysyłamy złoto w kopercie UDP/IP na adres rozgłoszeniowy 255.255.255.255
+                send_internet_trade_offer(0xFFFFFFFF);
+                kprintf("[%u] Wysłano 50 sztuk złota, w skarbcu zostało %d\n", global_ticks, gold);
+                beep(500, 10);
+            }
+
+            // Dwa klawisze do celowego wywracania systemu (test Kronik Klęski)
+            if (event == EV_TEST_DIV0) {
+                volatile int zero = 0;          // "volatile", żeby kompilator nie policzył tego za nas
+                kprintf("[%u] Test: dzielę przez zero...\n", global_ticks);
+                gold = gold / zero;
+            }
+            if (event == EV_TEST_PMM) pmm_self_test();   // Klawisz M: test zarządcy ramek
+            if (event == EV_TEST_HEAP) heap_stress_test();       // Klawisz F
+            if (event == EV_TEST_VMM) vmm_test_two_addresses();   // Klawisz P
+            if (event == EV_GREEDY) task_create("zachłanny", greedy_thread, 0);    // Klawisz Z
+            if (event == EV_TEST_OVERFLOW) {
+                // Klasyka: bufor na 8 znaków, a imię ma ich więcej. Pętla kopiuje "do zera".
+                const char* long_name = "Barbarossa Rudobrody";
+                char* name = (char*)malloc(8);
+                kprintf("[%u] Test: kopiuję %s do bufora na 8 znaków...\n", global_ticks, long_name);
+                int i = 0;
+                while (long_name[i] != 0) { name[i] = long_name[i]; i++; }
+                name[i] = 0;
+                free(name);         // Dopiero tutaj Strażnik zauważy martwego wartownika
+            }
+            if (event == EV_TEST_DOUBLE) {
+                int* treasure = (int*)malloc(sizeof(int) * 4);
+                treasure[0] = 1000;
+                free(treasure);
+                kprintf("[%u] Test: po zwolnieniu skarb ma wartość 0x%08x; zwalniam drugi raz...\n", global_ticks, treasure[0]);
+                free(treasure);     // Ten sam wskaźnik zwolniony po raz drugi
+            }
+            if (event == EV_TEST_NULL) {
+                // Klasyczny błąd: wskaźnik, który "na nic nie wskazuje", użyty jak prawdziwy
+                Unit* nobody = 0;
+                kprintf("[%u] Test: wpisuję pozycję jednostki przez pusty wskaźnik...\n", global_ticks);
+                nobody->x = 42;
+            }
+            if (event == EV_TEST_UD) {
+                kprintf("[%u] Test: wykonuję nieistniejący rozkaz...\n", global_ticks);
+                __asm__ volatile("ud2");        // Rozkaz, który z definicji nie istnieje
+            }
+
+            event = pop_event(); // Bierzemy następną karteczkę, dopóki są
+        }
+
+        // Poczta przychodząca (Polling koszyka Rx)
+        if (siec_gotowa && (rx_desc.status & 0x80000000) == 0) {
+            int received_gold = receive_internet_trade_offer();
+            if (received_gold > 0) {
+                kprintf("[%u] Odebrano %d sztuk złota z sieci\n", global_ticks, received_gold);
+                gold += received_gold;   // SĄSIAD PRZYSŁAŁ ZŁOTO!
+                beep(1500, 15);
+            }
+            rx_desc.msg_len = 0;
+            rx_desc.status = pcnet_desc_status(RX_BUFFER_SIZE, 0);
+        }
+
+        // Obsługa czasu: uciszanie dźwięku i animacja migania (co pół sekundy = 50 tyknięć zegara)
+        update_sound();
+        if (global_ticks - last_blink_tick >= 50) {
+            heap_check();           // Patrol Strażników: dwa razy na sekundę obchód całej sterty
+            osadnik_visible = !osadnik_visible;
+            last_blink_tick = global_ticks;
+        }
+
+        // Mysz przy krawędzi ekranu przewija mapę
+        camera_follow_mouse();
+
+        // SZTUCZNA INTELIGENCJA: co pół sekundy (50 tyknięć zegara) Barbarzyńca robi jeden krok
+        // w stronę Stolicy. A* nie zagląda już w piksele ekranu - pyta mapę o rodzaj terenu.
+        if (global_ticks - last_enemy_tick >= 50) {
+            last_enemy_tick = global_ticks;
+
+            if (calculate_heuristic(enemy_x, enemy_y, CAPITAL_X, CAPITAL_Y) < 20) {
+                // Barbarzyńca dobił do bram Stolicy! Ostrzegawczy pomruk i powrót na start.
+                kprintf("[%u] Barbarzyńca dotarł do Stolicy!\n", global_ticks);
+                beep(200, 30);
+                enemy_x = ENEMY_START_X;
+                enemy_y = ENEMY_START_Y;
+            } else {
+                int next_x, next_y;
+                if (find_path_astar(enemy_x, enemy_y, CAPITAL_X, CAPITAL_Y, &next_x, &next_y)) {
+                    enemy_x = next_x;
+                    enemy_y = next_y;
+                }
+            }
+        }
+
+        // Armia: cztery razy na sekundę każdy wojownik robi losowy krok.
+        // Wojownik, który stanie obok Barbarzyńcy, ginie razem z nim.
+        if (global_ticks - last_wander_tick >= 25) {
+            last_wander_tick = global_ticks;
+            units_wander();
+        }
+        if (units_fight_at(enemy_x, enemy_y)) {
+            kprintf("[%u] Bitwa na polu (%d, %d): poległ wojownik i Barbarzyńca, armia liczy %u\n",
+                    global_ticks, enemy_x, enemy_y, units_count());
+            beep(300, 5);
+            enemy_x = ENEMY_START_X;
+            enemy_y = ENEMY_START_Y;
+        }
+
+        // --- FAZA 2: RYSOWANIE W UKRYCIU (ZA KURTYNĄ) ---
+        // Krok A: mapa zakrywa cały ekran oprócz paska stanu, więc osobne czyszczenie
+        // brudnopisu nie jest już potrzebne - wystarczy zamalować sam pasek.
+        draw_world();
+        fill_rect(0, VIEW_PIXELS_Y, SCREEN_W, SCREEN_H - VIEW_PIXELS_Y, 20, 20, 40);
+
+        // Krok B: obiekty na mapie
+        draw_symbol_on_tile(CAPITAL_X, CAPITAL_Y, font_City, 255, 255, 255); // Stolica
+
+        if (state.miasto_aktywne) { // Miasto założone przez gracza
+            draw_symbol_on_tile(state.miasto_x, state.miasto_y, font_City, 255, 255, 255);
+        }
+
+        units_draw();   // Pomarańczowi wojownicy z koszar
+        beacons_draw(); // Wieże sygnałowe - o tym, czy świecą, decydują ich wątki
+
+        if (osadnik_visible) { // Migający Osadnik w aktualnej pozycji
+            draw_symbol_on_tile(state.osadnik_x, state.osadnik_y, font_S, 255, 255, 0);
+        }
+
+        // Rysujemy krwiożercze AI na czerwono!
+        draw_symbol_on_tile(enemy_x, enemy_y, font_Enemy, 255, 0, 0);
+
+        draw_minimap();
+
+        if (siec_gotowa) { // Ikona sieci
+            draw_symbol(12, 8, font_Network, 255, 0, 255);
+        }
+
+        draw_gold(); // Skarbiec
+
+        // Pasek stanu na dole ekranu - wreszcie możemy pisać tekstem!
+        // Dwa wiersze: w górnym pamięć, w dolnym gra
+        char status[160];
+        HeapStats heap;
+        heap_get_stats(&heap);
+        ksnprintf(status, sizeof(status), "Wolne ramki: %u z %u   Regiony: %u z %u   Sterta: %u KB zajęte z %u KB, fragmentacja %u%%",
+                  pmm_free_count(), pmm_total_count(), world_discovered_count(), WORLD_REGION_COUNT,
+                  heap.used_bytes / 1024, heap.heap_bytes / 1024, heap_fragmentation(&heap));
+        draw_text(16, 736, status, 255, 255, 255);
+        ksnprintf(status, sizeof(status), "Armia: %u wojowników (koszary: %u płyt po 4 KB)   Złoto: %d   Czas gry: %u s   Najdłuższa klatka: %u ms",
+                  units_count(), units_page_count(), gold, global_ticks / 100,
+                  longest_frame_ms > shown_frame_ms ? longest_frame_ms : shown_frame_ms);
+        draw_text(16, 752, status, 255, 255, 255);
+        if (safe_mode) draw_text(880, 752, "TRYB BEZPIECZNY", 255, 215, 0);
+
+        draw_task_panel();      // Monitor wątków
+
+        // Zawsze rysuj Mysz NA SAMEJ GÓRZE wszystkiego
+        draw_symbol(mouse_x, mouse_y, font_Cursor, 0, 255, 0);
+
+        // --- FAZA 3: PODNIESIENIE KURTYNY ---
+        // Wszystko narysowane na brudnopisie? Skopiuj to naraz na monitor!
+        swap_buffers();
+
+        // Krótka drzemka: czekamy na następne tyknięcie zegara (najwyżej 100 klatek na sekundę)
+        sleep(1);
+    }
+}

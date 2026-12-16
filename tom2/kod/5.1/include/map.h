@@ -1,0 +1,52 @@
+// --- PLIK: include/map.h ---
+// Wielka Mapa: świat zbudowany z kafelków
+#ifndef MAP_H_INCLUDED
+#define MAP_H_INCLUDED
+
+#define TILE_SIZE      16                // Kafelek (pole) ma na ekranie 16x16 pikseli
+#define REGION_TILES   32                // Region to kwadrat 32x32 pola...
+#define WORLD_REGIONS  32                // ...a świat to kwadrat 32x32 regiony
+#define WORLD_TILES    (REGION_TILES * WORLD_REGIONS)        // 1024 pola wzdłuż każdego boku
+
+#define VIEW_TILES_X   64                // Na ekranie mieszczą się 64 pola w poziomie (1024 / 16)
+#define VIEW_TILES_Y   46                // i 46 w pionie (736 / 16); dolne 32 piksele to pasek stanu
+#define VIEW_PIXELS_Y  (VIEW_TILES_Y * TILE_SIZE)
+
+// Rodzaje terenu
+#define T_OCEAN     0
+#define T_SAND      1
+#define T_GRASS     2
+#define T_FOREST    3
+#define T_HILLS     4
+#define T_MOUNTAIN  5
+
+// Kolor łąki (testy automatyczne rozpoznają po nim ląd)
+#define LAND_R 40
+#define LAND_G 140
+#define LAND_B 60
+
+// Jedno pole mapy: dokładnie 4 bajty.
+// Region 32x32 pola zajmuje więc 32 * 32 * 4 = 4096 bajtów - równo jedną ramkę pamięci!
+typedef struct {
+    unsigned char terrain;      // Rodzaj terenu (T_OCEAN, T_GRASS...)
+    unsigned char owner;        // Do kogo należy pole (0 = do nikogo)
+    unsigned char building;     // Co na nim stoi (0 = nic)
+    unsigned char reserved;     // Miejsce na przyszłe pomysły
+} Tile;
+
+extern int camera_x, camera_y;  // Które pole świata widać w lewym górnym rogu ekranu
+
+void world_init();                          // Przydziela pamięć na świat i generuje teren
+Tile* tile_at(int tx, int ty);              // Wskaźnik na pole o współrzędnych (tx, ty)
+int is_walkable(int tx, int ty);            // Czy po tym polu da się chodzić?
+
+void camera_move(int dx, int dy);           // Przesuwa kamerę o (dx, dy) pól
+void camera_follow_mouse();                 // Kursor przy krawędzi ekranu przewija mapę
+void camera_show(int tx, int ty);           // Dba, by pole (tx, ty) było widoczne
+
+void draw_world();                          // Rysuje widoczny fragment mapy
+void draw_minimap();                        // Rysuje miniaturę całego świata
+// Rysuje symbol 8x16 na polu (tx, ty) - o ile to pole jest teraz na ekranie
+void draw_symbol_on_tile(int tx, int ty, unsigned char* bitmap, int r, int g, int b);
+
+#endif

@@ -1,0 +1,139 @@
+// --- PLIK: src/timer.c ---
+// Zegar systemowy (PIT albo licznik Local APIC), funkcja sleep i stoper
+
+#include "io.h"
+#include "kprintf.h"
+#include "timer.h"
+#include "irqchip.h"
+#include "hpet.h"
+#include "task.h"
+#include "cpu.h"
+
+// NASZA TABLICA Z KRESKAMI
+// Słowo "volatile" jest tu krytyczne! Mówimy kompilatorowi: "Zważaj, ta zmienna
+// może zostać zmieniona w każdej chwili przez niewidzialne przerwanie sprzętowe w tle!"
+volatile unsigned int global_ticks = 0;
+
+// Sprawdzian dokładności: co 100 tyknięć notujemy wskazanie zegara HPET. Robimy to TUTAJ, w procedurze
+// przerwania, a nie w zwykłym wątku - wątek mógłby zostać wywłaszczony w połowie pomiaru i zmierzyłby
+// własne czekanie w kolejce do procesora zamiast zegara.
+static unsigned long long second_started_ns = 0;
+static volatile unsigned int last_second_us = 0;        // Ile mikrosekund trwało ostatnie 100 tyknięć
+
+static void check_second() {
+    if (!hpet_present || global_ticks % 100 != 0) return;
+    unsigned long long now = hpet_now_ns();
+    if (second_started_ns != 0) last_second_us = (unsigned int)((now - second_started_ns) / 1000);
+    second_started_ns = now;
+}
+
+// REAKCJA NA DZWONEK ZEGARA
+void timer_handler_c() {
+    global_ticks++; // Tyk! Stawiamy kreskę.
+    check_second();
+
+    // BARDZO WAŻNE: Po każdym odebranym przerwaniu sprzętowym musimy wysłać
+    // do Recepcjonistki (PIC) komunikat: "Zrozumiałem, sprawa załatwiona".
+    // Robimy to wysyłając sygnał EOI (End of Interrupt - wartość 0x20) na port 0x20.
+    // Bez tego PIC zablokuje wszystkie kolejne dzwonki na wieki!
+    irq_done(0);
+
+    // Karuzela: planista rozlicza czas i - być może - przełącza wątek. Wołamy go PO
+    // wysłaniu EOI: jeśli nastąpi przełączenie, do tej funkcji wrócimy dopiero za jakiś czas,
+    // a Recepcjonistka nie może tyle czekać na potwierdzenie.
+    task_tick();
+}
+
+// To samo tyknięcie, ale z licznika wbudowanego w Local APIC (od rozdziału 1.3).
+// Różni się tylko sposobem potwierdzenia: to przerwanie nie przechodzi przez I/O APIC.
+volatile unsigned int lapic_timer_ticks = 0;
+
+void apic_timer_handler_c() {
+    // To przerwanie dostaje KAŻDY procesor, ze swojego własnego licznika. Wspólny zegar systemowy
+    // prowadzi tylko procesor 0 - inaczej czas płynąłby tyle razy szybciej, ile mamy procesorów.
+    if (cpu_index() == 0) {
+        global_ticks++;
+        check_second();
+        lapic_timer_ticks++;
+    }
+    lapic_done();
+    task_tick();        // Planowanie: każdy procesor dla siebie
+}
+
+
+// INICJALIZACJA WIEŻY ZEGAROWEJ
+void init_timer(int hz) {
+    int divisor = 1193180 / hz; // Wyliczamy, jak bardzo spowolnić kwarc
+
+    // Rozkaz dla układu PIT (port 0x43): kanał 0, dzielnik w dwóch bajtach, TRYB 2 - "generator impulsów".
+    // W tomach 1 i 2 był tu tryb 3 ("fala prostokątna", rozkaz 0x36). Dla układu PIC nie ma różnicy:
+    // oba tryby dają jedno narastające zbocze na okres. Po przejściu na I/O APIC okazało się jednak,
+    // że w QEMU tryb 3 zgłasza DWA przerwania na okres - zegar chodził dwa razy za szybko.
+    // Tryb 2 daje krótki impuls raz na okres i działa poprawnie z oboma układami przerwań.
+    port_byte_out(0x43, 0x34);
+
+    // Rozbijamy nasz dzielnik (11931) na dwa jednobajtowe pakiety i wysyłamy na port 0x40.
+    // Najpierw młodsze 8 bitów (LOW), potem starsze 8 bitów (HIGH).
+    port_byte_out(0x40, divisor & 0xFF);
+    port_byte_out(0x40, (divisor >> 8) & 0xFF);
+}
+
+// POTĘŻNA FUNKCJA SYSTEMOWA: SLEEP
+// Wreszcie zasługuje na swoją nazwę: wątek, który ją woła, naprawdę zasypia,
+// a procesor dostają inni (albo nikt - wtedy zasypia też procesor).
+void sleep(int ticks) {
+    if (task_current() == 0) {
+        // Wątki jeszcze nie działają (wczesny start systemu): czekamy po staremu, w pętli
+        unsigned int end_ticks = global_ticks + ticks;
+        while (global_ticks < end_ticks) { }
+        return;
+    }
+    task_sleep(ticks);
+}
+
+// STOPER W MILISEKUNDACH
+// Zegar tyka co 10 ms - za rzadko, by mierzyć czas jednej klatki. Licznik cykli procesora
+// jest dokładny, ale nie wiemy, ile cykli mieści się w milisekundzie. Mierzymy to raz:
+// czekamy na tyknięcie zegara, odczytujemy licznik, czekamy 10 tyknięć i odczytujemy znowu.
+static unsigned int cycles_per_ms = 1;
+
+void stopwatch_calibrate() {
+    // Z zegarem HPET kalibracja jest dokładniejsza i nie zależy od tyknięć: mierzymy, ile cykli
+    // procesora mija przez 20 ms odmierzone licznikiem o rozdzielczości nanosekund.
+    if (hpet_present) {
+        unsigned long long start_cycles = read_cycle_counter();
+        hpet_wait_us(20000);
+        cycles_per_ms = (unsigned int)((read_cycle_counter() - start_cycles) / 20);
+        if (cycles_per_ms == 0) cycles_per_ms = 1;
+        return;
+    }
+    unsigned int tick = global_ticks;
+    while (global_ticks == tick) { }                    // Czekamy na równe tyknięcie
+    unsigned long long start = read_cycle_counter();
+    tick = global_ticks;
+    while (global_ticks < tick + 10) { }                // 10 tyknięć = 100 ms
+    cycles_per_ms = (unsigned int)((read_cycle_counter() - start) / 100);
+    if (cycles_per_ms == 0) cycles_per_ms = 1;
+}
+
+// RAPORT O ZEGARACH (klawisz F10): skąd biorą się tyknięcia i jak dokładne są
+void clocks_report() {
+    kprintf("[%u] Zegary: tyknięcia systemowe daje %s\n", global_ticks, lapic_timer_counts_per_tick ? "licznik Local APIC" : "układ PIT");
+    if (lapic_timer_counts_per_tick) {
+        // Licznik dzieli częstotliwość magistrali przez 16 i robi 'counts' kroków na 10 ms
+        unsigned int bus_khz = lapic_timer_counts_per_tick / 10 * 16 / 10;      // Uwaga na nazwę: wynik jest w dziesiątkach kHz
+        kprintf("      licznik Local APIC: %u jednostek na tyknięcie (magistrala ok. %u.%u MHz), tyknięć z niego: %u\n",
+                lapic_timer_counts_per_tick, bus_khz / 100, bus_khz % 100 / 10, lapic_timer_ticks);
+    }
+    kprintf("      stoper: %u cykli procesora na milisekundę\n", cycles_per_ms);
+    if (!hpet_present) { kprintf("      zegar HPET: brak - nie ma czym sprawdzić dokładności\n"); return; }
+
+    // Sprawdzian: 100 tyknięć powinno trwać dokładnie sekundę (pomiar z procedury przerwania, patrz wyżej)
+    if (last_second_us == 0) { kprintf("      sprawdzian: jeszcze nie minęła pełna sekunda pomiaru\n"); return; }
+    int error = (int)last_second_us - 1000000;
+    kprintf("      sprawdzian: ostatnie 100 tyknięć trwało %u mikrosekund według HPET (błąd %d na milion)\n", last_second_us, error);
+}
+
+unsigned int stopwatch_ms(unsigned long long since) {
+    return (unsigned int)((read_cycle_counter() - since) / cycles_per_ms);
+}

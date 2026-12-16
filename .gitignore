@@ -1,0 +1,15 @@
+# Wszystko, co powstaje z budowania i uruchamiania - da się odtworzyć poleceniem make albo skryptem
+build/
+*.o
+*.d
+*.elf
+*.iso
+*.pcap
+*.log
+# tom 1: wyniki skryptu build-common.sh
+tom1/kod/**/*.bin
+tom1/kod/**/*.img
+tom2/kod/1.1/*.bin
+tom2/kod/1.1/*.img
+magazyn.img
+dzwiek.wav

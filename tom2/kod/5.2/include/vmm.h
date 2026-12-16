@@ -1,0 +1,51 @@
+// --- PLIK: include/vmm.h ---
+// Wielka Iluzja: stronicowanie, czyli zarządca pamięci wirtualnej (Virtual Memory Manager)
+#ifndef VMM_H_INCLUDED
+#define VMM_H_INCLUDED
+
+// Bity wpisu w katalogu stron i w tablicy stron (dolne 12 bitów każdego wpisu)
+#define PAGE_PRESENT   0x001     // Strona istnieje - bez tego bitu każdy dostęp to Page Fault
+#define PAGE_WRITABLE  0x002     // Wolno do niej pisać
+#define PAGE_USER      0x004     // Wolno jej dotykać programom użytkownika (przyda się w Części IV)
+
+// Rozbiór adresu wirtualnego na trzy części: 10 + 10 + 12 bitów
+#define PAGE_DIR_INDEX(address)    ((unsigned int)(address) >> 22)             // Numer wpisu w katalogu
+#define PAGE_TABLE_INDEX(address)  (((unsigned int)(address) >> 12) & 0x3FF)   // Numer wpisu w tablicy
+#define PAGE_OFFSET(address)       ((unsigned int)(address) & 0xFFF)           // Przesunięcie w stronie
+
+// ---------------------------------------------------------------------
+// PLAN PRZESTRZENI ADRESOWEJ (4 GB adresów wirtualnych)
+//   0x00000000 - 0xBFFFFFFF   pusto: miejsce dla przyszłych programów użytkownika
+//   0xC0000000 - 0xDFFFFFFF   pamięć RAM "jak leci": adres wirtualny = fizyczny + 3 GB
+//                             (tu mieszka jądro: kod, dane, stos, sterta)
+//   0xF0000000 - ...          bufor ramki karty graficznej
+// ---------------------------------------------------------------------
+#define KERNEL_BASE       0xC0000000u    // Początek części adresów należącej do jądra
+#define DIRECT_MAP_LIMIT  0x20000000u    // Tyle RAM-u (512 MB) mieści się w oknie 0xC0000000-0xDFFFFFFF
+#define FRAMEBUFFER_BASE  0xF0000000u    // Wirtualny adres bufora ramki
+
+// Zamiana adresu fizycznego na wirtualny i z powrotem (tylko dla pamięci RAM z okna powyżej!)
+#define P2V(physical)  ((unsigned int)(physical) + KERNEL_BASE)
+#define V2P(virtual)   ((unsigned int)(virtual) - KERNEL_BASE)
+
+// Buduje docelowy katalog stron i przełącza na niego procesor.
+// Zwraca wirtualny adres bufora ramki.
+unsigned int vmm_init(unsigned int framebuffer_physical, unsigned int framebuffer_bytes);
+
+// Sprawia, że strona pod adresem wirtualnym 'virtual_address' prowadzi do ramki
+// 'physical_address'. Zwraca 1 albo 0, gdy zabrakło pamięci na tablicę stron.
+int vmm_map(unsigned int virtual_address, unsigned int physical_address, unsigned int flags);
+
+// Usuwa stronę z tablic. Od tej chwili dostęp do niej wywołuje Page Fault.
+void vmm_unmap(unsigned int virtual_address);
+
+// Tłumaczy adres wirtualny na fizyczny - tak, jak robi to procesor.
+// Zwraca 1 i wpisuje wynik do *physical_address albo 0, gdy strony nie ma.
+int vmm_translate(unsigned int virtual_address, unsigned int* physical_address);
+
+unsigned int vmm_page_table_count();     // Ile tablic stron już utworzyliśmy
+
+// Pokaz: jedna ramka widziana pod dwoma różnymi adresami wirtualnymi
+void vmm_test_two_addresses();
+
+#endif

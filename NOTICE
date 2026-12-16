@@ -1,0 +1,11 @@
+ASCII Empire - kod źródłowy do serii książek "ASCII Empire"
+Copyright 2026 Rafał Jackiewicz
+
+Kod w tym repozytorium jest udostępniony na licencji Apache License 2.0 (plik LICENSE).
+
+Materiały innych autorów:
+
+* Czcionka Terminus Font - Copyright (C) Dimitar Toshkov Zhekov, licencja SIL Open Font License 1.1.
+  Dotyczy plików czcionki/terminus16.psf i czcionki/terminus32.psf w katalogach tom3/kod/ (pełny tekst
+  licencji leży obok nich w pliku LICENCJA-Terminus.txt) oraz pliku src/font8x16.c w katalogach
+  tom2/kod/ i tom3/kod/, wygenerowanego z tej czcionki.
