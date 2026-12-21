@@ -9,7 +9,7 @@ To repozytorium zawiera kompletny kod źródłowy i wszystkie listingi z serii k
 | 1 | ASCII Empire, Tom 1: Kod Imperium | Napisz własny system operacyjny, który jest grą | 9798152901665 |
 | 2 | ASCII Empire, Tom 2: Epoka Wielu Władców | Od gry do prawdziwego systemu operacyjnego | 9798152920734 |
 | 3 | ASCII Empire, Tom 3: Imperium bez Granic | Wiele procesorów, okna, dźwięk i sieć |9798154705032 |
-| 4 | ASCII Empire, Tom 4: Na Otwartym Oceanie | Od emulatora do prawdziwego komputera | |
+| 4 | ASCII Empire, Tom 4: Na Otwartym Oceanie | Od emulatora do prawdziwego komputera |9798155167945 |
 
 Kod jest uzupełnieniem książek: to w nich jest wyjaśnione, co każdy plik robi i dlaczego wygląda właśnie tak.
 
